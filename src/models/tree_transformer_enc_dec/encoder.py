@@ -1,0 +1,101 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+ 
+from .embeddings import ( 
+    Embedding,
+    TreePositionalEmbedding
+    ) 
+from .masks import get_padding_mask, get_able_to_peak_mask
+
+N_MAX_POSITIONS = 4096  # maximum input sequence length
+
+
+class TreeEncoder(nn.Module):
+    def __init__(self, 
+                 vocab: object,
+                 num_layers: int, 
+                 d_model: int,
+                 n: int, # branching factor
+                 k: int, # max depth
+                 nhead: int,
+                 n_words,
+                 eos_index,
+                 pad_index,
+                 dim_feedforward: int = 2048,
+                 dropout: float = 0):
+        
+        super().__init__()
+
+        self.vocab = vocab
+
+        # dictionary
+        self.n_words = n_words
+        self.eos_index = eos_index
+        self.pad_index = pad_index
+
+        # model parameters
+        self.d_model = d_model
+        self.n = n
+        self.k = k
+        self.hidden_dim = dim_feedforward
+        self.n_heads = nhead    
+        self.n_layers = num_layers
+        self.dropout = dropout
+        assert self.d_model % self.n_heads == 0, 'transformer dim must be a multiple of n_heads'
+
+        # embeddings
+        self.token_embedding = Embedding(self.n_words, self.d_model, padding_idx=self.pad_index) 
+        self.layer_norm_emb = nn.LayerNorm(self.d_model, eps=1e-12)
+        self.tree_positional_embedding = TreePositionalEmbedding(self.n,
+                                                                 self.k,
+                                                                 self.d_model,
+                                                                 vocab)
+
+
+        self.encoder_layer = nn.TransformerEncoderLayer(d_model=self.d_model,
+                                                        nhead=self.n_heads,
+                                                        dim_feedforward=self.hidden_dim,
+                                                        dropout=self.dropout,
+                                                        layer_norm_eps =1e-12,
+                                                        batch_first=True ,
+                                                        norm_first=False)
+        self.encoder = nn.TransformerEncoder(self.encoder_layer, num_layers=self.n_layers)
+        
+
+    def forward(self, src):
+          
+        src = src.transpose(0, 1)  # batch size as dimension 0
+        # src is a batch of torch.tensor
+
+         
+        tree_pos_embedding = self.tree_positional_embedding(src)
+        
+
+        # Padding mask
+        src_padding_mask = get_padding_mask(src, self.pad_index).to(
+            device=src.device).bool()
+        # Here we want to have False where there are pad_idx (~ is 'not').
+        mask_pad_to_zeros = ~src_padding_mask
+        # token embeddings
+        tensor = self.token_embedding(src)
+        
+
+        tensor = tensor + tree_pos_embedding
+        tensor = self.layer_norm_emb(tensor)
+        tensor = F.dropout(tensor, p=self.dropout, training=self.training) 
+        tensor *= mask_pad_to_zeros.unsqueeze(-1).to(tensor.dtype) 
+        
+        # Attention mask : we are inside the encoder, so we can see every tokens
+        src_seq_len = src.shape[1] #slen as dim 1
+        src_mask = get_able_to_peak_mask(src_seq_len).to(device=src.device).bool()
+        
+
+        tensor = self.encoder(tensor,
+                              mask=src_mask, #used for attn_mask
+                              src_key_padding_mask=src_padding_mask) #key_padding_mask 
+
+        # move back sequence length to dimension 0
+        tensor = tensor.transpose(0, 1)
+
+        return tensor 

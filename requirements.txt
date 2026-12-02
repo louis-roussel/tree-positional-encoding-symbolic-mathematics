@@ -1,0 +1,4 @@
+# PyTorch: install it first, see README.md (Installation)
+sympy==1.13.3
+numpy
+matplotlib

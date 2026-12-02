@@ -1,0 +1,87 @@
+
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+from .embeddings import PositionalEmbedding, Embedding
+from .masks import get_padding_mask, get_no_peak_mask
+
+N_MAX_POSITIONS = 4096  # maximum input sequence length
+
+
+    
+class Decoder(nn.Module):
+    def __init__(self, 
+                 vocab: object,
+                 num_layers: int, 
+                 emb_dim: int,
+                 nhead: int,
+                 n_words,
+                 eos_index,
+                 pad_index,
+                 dim_feedforward: int = 2048,
+                 dropout: float = 0):
+
+        super().__init__()
+        self.vocab = vocab
+        self.n_words = n_words
+        self.eos_index = eos_index
+        self.pad_index = pad_index
+
+        # model parameters
+        self.dim = emb_dim       
+        self.hidden_dim = dim_feedforward
+        self.n_heads = nhead    
+        self.n_layers = num_layers
+        self.dropout = dropout
+        assert self.dim % self.n_heads == 0, 'transformer dim must be a multiple of n_heads'
+
+        # embeddings
+        self.token_embedding = Embedding(self.n_words, self.dim, padding_idx=self.pad_index)
+        self.positional_embedding = PositionalEmbedding(self.dim,N_MAX_POSITIONS)
+        self.layer_norm_emb = nn.LayerNorm(self.dim, eps=1e-12)
+        
+        self.decoder_layer = nn.TransformerDecoderLayer(d_model=self.dim,
+                                                        nhead=self.n_heads,
+                                                        dim_feedforward=self.hidden_dim,
+                                                        dropout=self.dropout,
+                                                        layer_norm_eps =1e-12,
+                                                        batch_first=True ,
+                                                        norm_first=False)
+        self.decoder = nn.TransformerDecoder(self.decoder_layer, num_layers=self.n_layers)
+
+
+    def forward(self, tgt, src_enc=None, src_padding_mask=None):
+  
+        tgt = tgt.transpose(0, 1)  # batch size as dimension 0
+        # Padding mask
+        tgt_padding_mask = get_padding_mask(tgt, self.pad_index).to(device=tgt.device).bool()
+         
+        # positions 
+        positional_emb = self.positional_embedding(tgt).transpose(0,1).to(device=tgt.device)
+        # Here we want to have False where there are pad_idx (~ is 'not').
+        mask_pad_to_zeros = ~tgt_padding_mask  
+
+        # embeddings
+        tensor = self.token_embedding(tgt)
+        tensor = tensor + positional_emb.expand_as(tensor)
+        tensor = self.layer_norm_emb(tensor)
+        tensor = F.dropout(tensor, p=self.dropout, training=self.training)  
+        tensor *= mask_pad_to_zeros.unsqueeze(-1).to(tensor.dtype) 
+             
+        # Attention mask to hide next tokens
+        tgt_seq_len = tgt.shape[1] #slen as dim 1
+        tgt_mask = get_no_peak_mask(tgt_seq_len).to(device=tgt.device).bool()
+
+        # tensor in transformer decoder
+        tensor = self.decoder(tensor, 
+                              src_enc,
+                              tgt_mask=tgt_mask,
+                              memory_mask=None,
+                              tgt_key_padding_mask=tgt_padding_mask,
+                              memory_key_padding_mask=src_padding_mask) 
+
+        # move back sequence length to dimension 0
+        tensor = tensor.transpose(0, 1)
+
+        return tensor 
